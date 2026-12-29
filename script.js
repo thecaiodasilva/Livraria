@@ -1,7 +1,4 @@
-// Lembre-se de restringir esta chave no Google Cloud Console
-// para aceitar apenas https://thecaiodasilva.github.io/* e apenas a Books API.
-const API_KEY = 'AIzaSyA4IvS30etNgLyimhOlIvu8Po4wBpj9JBk';
-const DEFAULT_QUERY = 'subject:fiction';
+const DEFAULT_QUERY = 'machado de assis';
 const RESULTS_PER_PAGE = 12;
 
 const FALLBACK_COVER =
@@ -18,8 +15,7 @@ let currentPage = 1;
 let isLoading = false;
 let hasMore = true;
 let lastScrollPosition = 0;
-let activeQuery = DEFAULT_QUERY;
-let activeLanguage = 'pt';
+let activeParams = { q: DEFAULT_QUERY };
 
 // Elemento de carregamento
 const loadingEl = document.createElement('div');
@@ -28,9 +24,14 @@ loadingEl.innerHTML = '<i class="fas fa-spinner fa-spin" aria-hidden="true"></i>
 document.body.appendChild(loadingEl);
 
 // Utilitários
-function getCoverUrl(info) {
-    const thumb = info?.imageLinks?.thumbnail || info?.imageLinks?.smallThumbnail;
-    return thumb ? thumb.replace('http://', 'https://') : FALLBACK_COVER;
+function getCoverUrl(doc, size = 'M') {
+    if (doc?.cover_i) {
+        return `https://covers.openlibrary.org/b/id/${doc.cover_i}-${size}.jpg`;
+    }
+    if (doc?.isbn?.[0]) {
+        return `https://covers.openlibrary.org/b/isbn/${doc.isbn[0]}-${size}.jpg`;
+    }
+    return FALLBACK_COVER;
 }
 
 function escapeHtml(text = '') {
@@ -39,41 +40,35 @@ function escapeHtml(text = '') {
     return div.innerHTML;
 }
 
-function stripHtml(html = '') {
-    const div = document.createElement('div');
-    div.innerHTML = html;
-    return div.textContent || div.innerText || '';
+function extractDescription(rawDescription) {
+    if (!rawDescription) return '';
+    if (typeof rawDescription === 'string') return rawDescription;
+    if (typeof rawDescription === 'object' && rawDescription.value) return rawDescription.value;
+    return '';
 }
 
-// Função para analisar a busca com filtros (autor:, editora:, categoria:, isbn:, idioma:)
+// Analisa filtros no formato: autor:..., editora:..., categoria:..., isbn:..., idioma:...
 function parseSearchQuery(input) {
     const raw = input.trim();
     if (!raw) {
-        return { query: DEFAULT_QUERY, language: 'pt' };
+        return { q: DEFAULT_QUERY };
     }
 
-    const filters = {
-        query: [],
-        author: '',
-        publisher: '',
-        category: '',
-        isbn: '',
-        language: ''
-    };
+    const params = {};
+    const freeText = [];
 
     const filterMap = {
         autor: 'author',
         editora: 'publisher',
-        categoria: 'category',
+        categoria: 'subject',
         isbn: 'isbn',
         idioma: 'language'
     };
 
     const parts = raw.split(/(autor|editora|categoria|isbn|idioma):/i);
 
-    // O primeiro bloco antes de qualquer filtro é busca livre
     if (parts[0].trim()) {
-        filters.query.push(parts[0].trim());
+        freeText.push(parts[0].trim());
     }
 
     for (let i = 1; i < parts.length; i += 2) {
@@ -82,20 +77,20 @@ function parseSearchQuery(input) {
         const mappedKey = filterMap[key];
 
         if (mappedKey && value) {
-            filters[mappedKey] = value;
+            params[mappedKey] = value;
         }
     }
 
-    let finalQuery = filters.query.join(' ');
-    if (filters.author) finalQuery += ` inauthor:${filters.author}`;
-    if (filters.publisher) finalQuery += ` inpublisher:${filters.publisher}`;
-    if (filters.category) finalQuery += ` subject:${filters.category}`;
-    if (filters.isbn) finalQuery += ` isbn:${filters.isbn}`;
+    if (freeText.length > 0) {
+        params.q = freeText.join(' ');
+    }
 
-    return {
-        query: finalQuery.trim() || DEFAULT_QUERY,
-        language: filters.language
-    };
+    // Se nada foi extraído, usa o texto inteiro como busca geral
+    if (Object.keys(params).length === 0) {
+        params.q = raw;
+    }
+
+    return params;
 }
 
 // Mensagem de estado (vazio / erro)
@@ -104,13 +99,29 @@ function showStatusMessage(message) {
     results.innerHTML = `<p style="text-align:center; padding:2rem; color:var(--light-text);">${escapeHtml(message)}</p>`;
 }
 
+// Monta a URL de busca da Open Library
+function buildSearchUrl(params, page, limit = RESULTS_PER_PAGE) {
+    const url = new URL('https://openlibrary.org/search.json');
+
+    Object.entries(params).forEach(([key, value]) => {
+        if (value) url.searchParams.set(key, value);
+    });
+
+    url.searchParams.set('page', String(page));
+    url.searchParams.set('limit', String(limit));
+    url.searchParams.set(
+        'fields',
+        'key,title,author_name,publisher,first_publish_year,number_of_pages_median,language,isbn,subject,cover_i,ratings_average,ratings_count'
+    );
+
+    return url.toString();
+}
+
 // Função principal de busca
 async function searchBooks(shouldReset = true) {
     if (shouldReset) {
         const input = document.getElementById('searchInput').value;
-        const parsed = parseSearchQuery(input);
-        activeQuery = parsed.query;
-        activeLanguage = parsed.language;
+        activeParams = parseSearchQuery(input);
         currentPage = 1;
         hasMore = true;
         document.getElementById('results').innerHTML = '<div class="results-grid"></div>';
@@ -121,28 +132,24 @@ async function searchBooks(shouldReset = true) {
     loadingEl.style.display = 'block';
 
     try {
-        const startIndex = (currentPage - 1) * RESULTS_PER_PAGE;
-        let url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(activeQuery)}&startIndex=${startIndex}&maxResults=${RESULTS_PER_PAGE}&key=${API_KEY}`;
-        if (activeLanguage) {
-            url += `&langRestrict=${encodeURIComponent(activeLanguage)}`;
-        }
-
+        const url = buildSearchUrl(activeParams, currentPage, RESULTS_PER_PAGE);
         const response = await fetch(url);
         if (!response.ok) {
             throw new Error(`Erro na API: ${response.status}`);
         }
 
         const data = await response.json();
-        const items = data.items || [];
+        const docs = data.docs || [];
 
-        if (shouldReset && items.length === 0) {
+        if (shouldReset && docs.length === 0) {
             hasMore = false;
             showStatusMessage('Nenhum livro encontrado para essa busca. Tente outro termo.');
             return;
         }
 
-        hasMore = items.length === RESULTS_PER_PAGE;
-        displayResults(items, !shouldReset);
+        const totalFound = data.numFound || 0;
+        hasMore = docs.length === RESULTS_PER_PAGE && currentPage * RESULTS_PER_PAGE < totalFound;
+        displayResults(docs, !shouldReset);
         currentPage++;
     } catch (error) {
         console.error('Erro:', error);
@@ -167,8 +174,7 @@ function displayResults(books, append = false) {
     if (!append) grid.innerHTML = '';
 
     books.forEach((book) => {
-        const info = book.volumeInfo || {};
-        const title = info.title || 'Título desconhecido';
+        const title = book.title || 'Título desconhecido';
 
         const card = document.createElement('div');
         card.className = 'book-card';
@@ -184,9 +190,10 @@ function displayResults(books, append = false) {
         });
 
         card.innerHTML = `
-            <img src="${getCoverUrl(info)}"
+            <img src="${getCoverUrl(book, 'M')}"
                  class="book-cover"
                  loading="lazy"
+                 onerror="this.onerror=null;this.src='${FALLBACK_COVER}'"
                  alt="${escapeHtml(title)}">
             <div class="book-title">${escapeHtml(title)}</div>
         `;
@@ -196,14 +203,36 @@ function displayResults(books, append = false) {
     });
 }
 
+// Busca a sinopse completa no endpoint da obra (/works/OL...W.json)
+async function fetchWorkDescription(workKey, targetEl) {
+    if (!workKey) return;
+
+    try {
+        const response = await fetch(`https://openlibrary.org${workKey}.json`);
+        if (!response.ok) return;
+
+        const data = await response.json();
+        const description = extractDescription(data.description);
+
+        if (description && targetEl) {
+            targetEl.innerHTML = `<h3>Sinopse</h3><p>${escapeHtml(description)}</p>`;
+            targetEl.style.display = 'block';
+        }
+    } catch (error) {
+        console.error('Erro ao carregar sinopse:', error);
+    }
+}
+
 // Overlay de detalhes
 function showFullDetails(book) {
     lastScrollPosition = window.scrollY;
     document.body.style.overflow = 'hidden';
 
-    const info = book.volumeInfo || {};
-    const title = info.title || 'Título desconhecido';
-    const description = info.description ? stripHtml(info.description) : '';
+    const title = book.title || 'Título desconhecido';
+    const categories = (book.subject || []).slice(0, 6);
+    const publishers = (book.publisher || []).slice(0, 3);
+    const languages = (book.language || []).map((lang) => lang.toUpperCase());
+    const isbns = (book.isbn || []).slice(0, 3);
 
     const overlay = document.createElement('div');
     overlay.className = 'book-overlay';
@@ -215,20 +244,22 @@ function showFullDetails(book) {
         <div class="overlay-content">
             <button type="button" class="close-btn">&times; Fechar</button>
             <div class="full-details">
-                <img src="${getCoverUrl(info)}" alt="${escapeHtml(title)}">
+                <img src="${getCoverUrl(book, 'L')}"
+                     onerror="this.onerror=null;this.src='${FALLBACK_COVER}'"
+                     alt="${escapeHtml(title)}">
                 <div class="details">
                     <h2>${escapeHtml(title)}</h2>
                     <div class="metadata">
-                        ${info.authors ? `<p><strong>Autor(es):</strong> ${escapeHtml(info.authors.join(', '))}</p>` : ''}
-                        ${info.publisher ? `<p><strong>Editora:</strong> ${escapeHtml(info.publisher)}</p>` : ''}
-                        ${info.publishedDate ? `<p><strong>Publicação:</strong> ${escapeHtml(info.publishedDate)}</p>` : ''}
-                        ${info.pageCount ? `<p><strong>Páginas:</strong> ${escapeHtml(String(info.pageCount))}</p>` : ''}
-                        ${info.language ? `<p><strong>Idioma:</strong> ${escapeHtml(info.language.toUpperCase())}</p>` : ''}
-                        ${info.averageRating ? `<p><strong>Avaliação:</strong> ${escapeHtml(String(info.averageRating))} ★ (${escapeHtml(String(info.ratingsCount || 0))} votos)</p>` : ''}
-                        ${info.industryIdentifiers ? `<p><strong>ISBN:</strong> ${escapeHtml(info.industryIdentifiers.map((i) => i.identifier).join(', '))}</p>` : ''}
-                        ${info.categories ? `<p><strong>Categorias:</strong> ${info.categories.map((c) => `<span>${escapeHtml(c)}</span>`).join('')}</p>` : ''}
+                        ${book.author_name?.length ? `<p><strong>Autor(es):</strong> ${escapeHtml(book.author_name.join(', '))}</p>` : ''}
+                        ${publishers.length ? `<p><strong>Editora:</strong> ${escapeHtml(publishers.join(', '))}</p>` : ''}
+                        ${book.first_publish_year ? `<p><strong>Publicação:</strong> ${escapeHtml(String(book.first_publish_year))}</p>` : ''}
+                        ${book.number_of_pages_median ? `<p><strong>Páginas:</strong> ${escapeHtml(String(book.number_of_pages_median))}</p>` : ''}
+                        ${languages.length ? `<p><strong>Idioma:</strong> ${escapeHtml(languages.join(', '))}</p>` : ''}
+                        ${book.ratings_average ? `<p><strong>Avaliação:</strong> ${book.ratings_average.toFixed(1)} ★ (${escapeHtml(String(book.ratings_count || 0))} votos)</p>` : ''}
+                        ${isbns.length ? `<p><strong>ISBN:</strong> ${escapeHtml(isbns.join(', '))}</p>` : ''}
+                        ${categories.length ? `<p><strong>Categorias:</strong> ${categories.map((c) => `<span>${escapeHtml(c)}</span>`).join('')}</p>` : ''}
                     </div>
-                    ${description ? `<div class="description"><h3>Sinopse</h3><p>${escapeHtml(description)}</p></div>` : ''}
+                    <div class="description" id="book-description" style="display:none;"></div>
                     <div class="recommendations">
                         <h3>Livros Recomendados</h3>
                         <div class="recommendations-grid"></div>
@@ -238,7 +269,6 @@ function showFullDetails(book) {
         </div>
     `;
 
-    // Fechar no botão ou clicando fora do card
     overlay.querySelector('.close-btn').addEventListener('click', closeOverlay);
     overlay.addEventListener('click', (event) => {
         if (event.target === overlay) closeOverlay();
@@ -249,22 +279,26 @@ function showFullDetails(book) {
     overlay.style.display = 'block';
     overlay.querySelector('.close-btn').focus();
 
+    fetchWorkDescription(book.key, overlay.querySelector('#book-description'));
     fetchRecommendations(book);
 }
 
 // Buscar recomendações (excluindo o próprio livro)
 async function fetchRecommendations(book) {
-    const info = book.volumeInfo || {};
-    const searchTerm = info.categories?.[0] || info.authors?.[0] || info.title || DEFAULT_QUERY;
-    const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(searchTerm)}&maxResults=5&key=${API_KEY}`;
+    const recParams = book.subject?.[0]
+        ? { subject: book.subject[0] }
+        : book.author_name?.[0]
+            ? { author: book.author_name[0] }
+            : { q: book.title || DEFAULT_QUERY };
 
     try {
+        const url = buildSearchUrl(recParams, 1, 5);
         const response = await fetch(url);
         if (!response.ok) return;
 
         const data = await response.json();
-        const filtered = (data.items || [])
-            .filter((item) => item.id !== book.id)
+        const filtered = (data.docs || [])
+            .filter((item) => item.key !== book.key)
             .slice(0, 3);
 
         displayRecommendations(filtered);
@@ -273,7 +307,7 @@ async function fetchRecommendations(book) {
     }
 }
 
-// Exibir recomendações sem onclick inline
+// Exibir recomendações
 function displayRecommendations(books) {
     const grid = document.querySelector('.recommendations-grid');
     if (!grid) return;
@@ -286,8 +320,7 @@ function displayRecommendations(books) {
     }
 
     books.forEach((book) => {
-        const info = book.volumeInfo || {};
-        const title = info.title || 'Título desconhecido';
+        const title = book.title || 'Título desconhecido';
 
         const card = document.createElement('div');
         card.className = 'recommendation-card';
@@ -296,7 +329,10 @@ function displayRecommendations(books) {
         card.setAttribute('aria-label', `Ver detalhes de ${title}`);
 
         card.innerHTML = `
-            <img src="${getCoverUrl(info)}" loading="lazy" alt="${escapeHtml(title)}">
+            <img src="${getCoverUrl(book, 'M')}"
+                 loading="lazy"
+                 onerror="this.onerror=null;this.src='${FALLBACK_COVER}'"
+                 alt="${escapeHtml(title)}">
             <p>${escapeHtml(title)}</p>
         `;
 
@@ -341,5 +377,5 @@ document.addEventListener('keydown', (event) => {
     }
 });
 
-// Busca inicial segura
+// Busca inicial
 searchBooks(true);
