@@ -107,6 +107,14 @@ function displayResults(books, append = false) {
         const info = book.volumeInfo;
         const card = document.createElement('div');
         card.className = 'book-card';
+        card.tabIndex = 0;
+        card.setAttribute('role', 'button');
+        card.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                card.click();
+            }
+        });
         card.innerHTML = `
             <img src="${info.imageLinks?.thumbnail?.replace('http://', 'https://') || 'https://via.placeholder.com/150x200?text=Sem+Capa'}" 
                  class="book-cover" 
@@ -154,8 +162,13 @@ function showFullDetails(book) {
         </div>
     `;
 
+    document.querySelector('.book-overlay')?.remove();
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', 'Detalhes do livro');
     document.body.appendChild(overlay);
     overlay.style.display = 'block';
+    overlay.querySelector('.close-btn').focus();
     fetchRecommendations(book);
 }
 
@@ -205,10 +218,14 @@ window.addEventListener('scroll', () => {
     }
 });
 
-document.querySelector('button').addEventListener('click', () => searchBooks(true));
+document.querySelector('.search-container button').addEventListener('click', () => searchBooks(true));
 document.getElementById('searchInput').addEventListener('keypress', (e) => {
     if (e.key === 'Enter') searchBooks(true);
 });
 
 // Iniciar
 searchBooks(true);
+
+document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && document.querySelector('.book-overlay')) closeOverlay();
+});
